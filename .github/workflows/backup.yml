@@ -1,0 +1,68 @@
+name: blog-backup
+
+# Backs up https://alex-kwok.blogspot.com every week: every post's text, metadata,
+# embed links and pictures. The articles/ folder (about 490 MB with original-size
+# pictures) is too big for git, so it lives on the blog-backup release as one zip
+# per year (articles-<year>.zip) next to posts.csv, images.csv and embeds.csv.
+# The three CSV files are also committed to the repository so they show as tables.
+
+on:
+  schedule:
+    - cron: "30 12 * * 0" # Sunday 20:30 HKT
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: blog-backup
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: blog-backup
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m unittest discover -s tests
+      - run: >
+          gh release view "$TAG" ||
+          gh release create "$TAG" --title "alex-kwok.blogspot.com 備份"
+          --notes "每星期自動更新。posts.csv 為全部文章索引，images.csv 為每張圖片，embeds.csv 為每個嵌入連結；articles-<年份>.zip 內每篇文章一個資料夾（metadata.json、content.html、post.html、content.txt、images/）。"
+      # Earlier zips are the run's state: unchanged posts are not fetched again.
+      # The first run has no zips yet: nullglob makes the loop run zero times.
+      - run: |
+          shopt -s nullglob
+          mkdir -p backup prev
+          gh release download "$TAG" -p 'articles-*.zip' -D prev || true
+          for z in prev/*.zip; do unzip -qo "$z" -d backup; done
+      - id: backup
+        run: python3 backup_blog.py --out backup | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() && steps.backup.outcome != 'skipped' }}
+        run: |
+          shopt -s nullglob
+          mkdir -p zips
+          cd backup
+          years=$(ls articles | cut -c1-4 | sort -u)
+          for y in $years; do
+            zip -qr "../zips/articles-$y.zip" articles/"$y"-*
+          done
+          cd ..
+          ls -la zips | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release upload "$TAG" zips/*.zip backup/posts.csv backup/images.csv backup/embeds.csv --clobber
+      # Keep the CSV files in the repository current, so they can be read on GitHub.
+      - if: ${{ !cancelled() && steps.backup.outcome == 'success' }}
+        run: |
+          cp backup/posts.csv backup/images.csv backup/embeds.csv .
+          git add posts.csv images.csv embeds.csv
+          if git diff --cached --quiet; then echo "CSV unchanged"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "chore: update CSV indexes $(date -u +%F)"
+          git push
